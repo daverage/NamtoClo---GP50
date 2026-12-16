@@ -824,7 +824,10 @@ bool deleteSnapTone(int visibleSlot, std::wstring& error) {
 
     if (!sendSnapToneDelete(session, visibleSlot, error)) return false;
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    // The delete selector has no acknowledgement. Give the device time to
+    // commit the slot update before the GUI immediately opens a new MIDI
+    // session to read the catalogue (selector 0x24 / response 0x48).
+    std::this_thread::sleep_for(std::chrono::milliseconds(1000));
     return true;
 }
 
