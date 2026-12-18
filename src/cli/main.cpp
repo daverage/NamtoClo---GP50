@@ -23,6 +23,9 @@
 //   upload <file.clo> --slot N [--debug-midi] [--json]
 //   gp200-upload <file.clo> --slot N|AMP1..AMP5|DIST1..DIST5 [--debug-midi] [--json]
 //   clo-info <file.clo> [--json]
+//   level <file.clo>... [--level-target dB | --level-match ref.clo] [--gain-db dB]
+//                       [--peak-ceiling dB] [--output dir] [--in-place] [--json]
+//   (convert also accepts --level-target/--level-match/--gain-db/--peak-ceiling)
 //   tone3000 status [--json]                                  (macOS only)
 //   tone3000 login [--publishable-key t3k_pub_...] [--json]   (macOS only)
 //   tone3000 logout [--json]                                  (macOS only)
@@ -40,6 +43,7 @@
 #include "gp200_midi.hpp"
 #include "midi_transport.hpp"
 #include "common.hpp"
+#include "loudness.hpp"
 #include "platform.hpp"
 #include <fstream>
 #if defined(__APPLE__)
@@ -51,6 +55,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <iostream>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -58,6 +63,39 @@
 namespace {
 
 namespace fs = ntc::fs;
+
+// Wide-text output. Status and device text arrive as std::wstring from the
+// portable core. On Linux, std::wcout and std::cout cannot share stdout:
+// libstdc++ writes wide output with putwc, which fixes stdout's orientation
+// to wide, after which every std::cout write is silently dropped (this lost
+// the "GP-200 CLO:" result lines and would hide upload results). So on Linux
+// a line is converted to UTF-8 and written through the narrow streams; other
+// platforms keep their existing wide-stream behavior. Each wout()/werr()
+// expression buffers one statement's text and writes it when the statement ends.
+class WideLine {
+public:
+    explicit WideLine(bool toStderr) : toStderr_(toStderr) {}
+    WideLine(const WideLine&) = delete;
+    WideLine& operator=(const WideLine&) = delete;
+    template <class T>
+    WideLine& operator<<(const T& value) {
+        buffer_ << value;
+        return *this;
+    }
+    ~WideLine() {
+#if defined(__linux__)
+        (toStderr_ ? std::cerr : std::cout) << ntc::toUtf8(buffer_.str()) << std::flush;
+#else
+        (toStderr_ ? std::wcerr : std::wcout) << buffer_.str() << std::flush;
+#endif
+    }
+
+private:
+    bool toStderr_;
+    std::wostringstream buffer_;
+};
+WideLine wout() { return WideLine(false); }
+WideLine werr() { return WideLine(true); }
 
 void printUsage() {
     std::cerr <<
@@ -75,6 +113,11 @@ void printUsage() {
         "  namtoclo gp200-upload <file.clo> --slot N|AMP1..AMP5|DIST1..DIST5 [--debug-midi] [--json]\n"
         "                        (GP-200 fixed 10-slot upload: AMP1-5 -> slot 0-4, DIST1-5 -> slot 5-9)\n"
         "  namtoclo clo-info <file.clo> [--json]\n"
+        "  namtoclo level <file.clo>... [--level-target dB | --level-match ref.clo] [--gain-db dB]\n"
+        "                 [--peak-ceiling dB] [--output dir] [--in-place] [--json]\n"
+        "                 (no options: report each file's output level; see loudness.hpp)\n"
+        "  convert also accepts --level-target dB | --level-match ref.clo, --gain-db dB, --peak-ceiling dB\n"
+        "                 (applied to the converted files before any --slot upload)\n"
         "  namtoclo eq-match-batch <corpusDir> <outputDir> [--clips-dir <dir>]\n"
         "                          (research tool -- see ntc::runEqMatchExperiment; corpusDir must\n"
         "                          contain development/ and selection/ subfolders of *.nam files,\n"
@@ -116,7 +159,24 @@ struct Args {
     std::string sort;
     bool noPlay = false;
     std::string clipsDir;
+    // Output-level normalization (loudness.hpp)
+    std::optional<double> levelTarget;
+    std::string levelMatch;
+    double gainDb = 0.0;
+    bool gainSet = false;
+    std::optional<double> peakCeiling;
+    bool inPlace = false;
 };
+
+double parseDb(const std::string& flag, const std::string& value) {
+    try {
+        std::size_t used = 0;
+        const double v = std::stod(value, &used);
+        if (used == value.size()) return v;
+    } catch (...) {}
+    std::cerr << "Invalid number for " << flag << ": " << value << "\n";
+    std::exit(2);
+}
 
 Args parseArgs(int argc, char** argv, int startAt) {
     Args a;
@@ -153,6 +213,11 @@ Args parseArgs(int argc, char** argv, int startAt) {
         else if (arg == "--sort") a.sort = next("--sort");
         else if (arg == "--no-play") a.noPlay = true;
         else if (arg == "--clips-dir") a.clipsDir = next("--clips-dir");
+        else if (arg == "--level-target") a.levelTarget = parseDb(arg, next("--level-target"));
+        else if (arg == "--level-match") a.levelMatch = next("--level-match");
+        else if (arg == "--gain-db") { a.gainDb = parseDb(arg, next("--gain-db")); a.gainSet = true; }
+        else if (arg == "--peak-ceiling") a.peakCeiling = parseDb(arg, next("--peak-ceiling"));
+        else if (arg == "--in-place") a.inPlace = true;
         else a.positional.push_back(arg);
     }
     return a;
@@ -236,7 +301,52 @@ ntc::ToneMatchReferenceMode parseReferenceMode(const std::string& s) {
     return ntc::ToneMatchReferenceMode::Auto;
 }
 
+bool levelingRequested(const Args& a) {
+    return a.levelTarget.has_value() || !a.levelMatch.empty() || a.gainSet;
+}
+
+// Returns false (after printing why) if the options conflict.
+bool makeLevelRequest(const Args& a, ntc::LevelRequest& r) {
+    if (a.levelTarget && !a.levelMatch.empty()) {
+        std::cerr << "--level-target and --level-match are mutually exclusive\n";
+        return false;
+    }
+    r.targetDb = a.levelTarget;
+    r.matchClo = a.levelMatch;
+    r.gainDb = a.gainDb;
+    r.peakCeilingDb = a.peakCeiling;
+    return true;
+}
+
+std::string formatDb(double v) {
+    std::ostringstream os;
+    os.setf(std::ios::fixed);
+    os.precision(2);
+    os << v;
+    return os.str();
+}
+
+JsonObj levelJson(const fs::path& in, const fs::path& out, const ntc::LevelResult& r) {
+    JsonObj o;
+    o.boolean("ok", true).str("input", in.string()).str("output", out.string())
+     .num("b_taps", static_cast<int>(r.before.blockBTaps))
+     .num("level_before_db", r.before.levelDb).num("peak_before_db", r.before.peakDb)
+     .num("gain_db", r.appliedGainDb).boolean("peak_limited", r.peakLimited)
+     .num("level_after_db", r.after.levelDb).num("peak_after_db", r.after.peakDb);
+    if (r.matchedLevelDb) o.num("match_level_db", *r.matchedLevelDb);
+    return o;
+}
+
+void printLevelResult(const fs::path& out, const ntc::LevelResult& r) {
+    std::cout << "  " << out.filename().string() << ": level " << formatDb(r.before.levelDb) << " -> "
+              << formatDb(r.after.levelDb) << " dB (gain " << (r.appliedGainDb >= 0 ? "+" : "")
+              << formatDb(r.appliedGainDb) << " dB" << (r.peakLimited ? ", limited by --peak-ceiling" : "")
+              << "), peak " << formatDb(r.after.peakDb) << " dB\n";
+}
+
 int cmdConvert(const Args& a) {
+    ntc::LevelRequest levelRequest;
+    if (levelingRequested(a) && !makeLevelRequest(a, levelRequest)) return 2;
     if (a.positional.empty()) {
         std::cerr << "convert: missing <input.nam>\n";
         return 2;
@@ -283,26 +393,51 @@ int cmdConvert(const Args& a) {
                 o.str("message", ntc::toUtf8(status));
                 emitEventFields("progress", o.build().substr(1, o.build().size() - 2));
             } else {
-                std::wcout << status << L"\n";
+                wout() << status << L"\n";
             }
         });
 
+    // Output-level normalization runs before the final report, so in --json
+    // mode the "complete" event stays the last line (see the JSON contract at
+    // the top of this file).
+    std::string levelError;
+    if (result.ok && levelingRequested(a)) {
+        if (!a.json) std::cout << "Output level:\n";
+        for (const fs::path& clo : {result.gp2001024, result.gp5gp50Compact}) {
+            if (clo.empty()) continue;
+            ntc::LevelResult lr;
+            if (!ntc::levelClo(clo, clo, levelRequest, lr, levelError)) {
+                levelError = "Output level failed for " + clo.string() + ": " + levelError;
+                break;
+            }
+            if (a.json) {
+                const JsonObj o = levelJson(clo, clo, lr);
+                emitEventFields("level", o.build().substr(1, o.build().size() - 2));
+            } else {
+                printLevelResult(clo, lr);
+            }
+        }
+    }
+    const bool ok = result.ok && levelError.empty();
+
     if (a.json) {
         JsonObj o;
-        o.boolean("ok", result.ok)
+        o.boolean("ok", ok)
          .str("input", inputNam.string())
          .str("output_gp200", result.gp2001024.string())
          .str("output_gp5gp50", result.gp5gp50Compact.string())
-         .str("error", result.error);
+         .str("error", result.ok ? levelError : result.error);
         emitEventFields("complete", o.build().substr(1, o.build().size() - 2));
     } else if (!result.ok) {
         std::cerr << "Conversion failed: " << result.error << "\n";
+    } else if (!levelError.empty()) {
+        std::cerr << levelError << "\n";
     } else {
         std::cout << "GP-200 CLO:    " << result.gp2001024.string() << "\n";
         if (!result.gp5gp50Compact.empty())
             std::cout << "GP-5/GP-50 CLO: " << result.gp5gp50Compact.string() << "\n";
     }
-    if (!result.ok) return 1;
+    if (!ok) return 1;
 
     if (a.slot >= 0) {
         const fs::path uploadSource = !result.gp5gp50Compact.empty() ? result.gp5gp50Compact : result.gp2001024;
@@ -313,7 +448,7 @@ int cmdConvert(const Args& a) {
                     o.num("current", cur).num("total", total).str("message", ntc::toUtf8(status));
                     emitEventFields("progress", o.build().substr(1, o.build().size() - 2));
                 } else {
-                    std::wcout << L"[" << cur << L"/" << total << L"] " << status << L"\n";
+                    wout() << L"[" << cur << L"/" << total << L"] " << status << L"\n";
                 }
             });
         if (a.json) {
@@ -321,7 +456,7 @@ int cmdConvert(const Args& a) {
             o.boolean("ok", uploadResult.ok).num("slot", a.slot).str("message", ntc::toUtf8(uploadResult.message));
             emitEventFields("complete", o.build().substr(1, o.build().size() - 2));
         } else {
-            std::wcout << uploadResult.message << L"\n";
+            wout() << uploadResult.message << L"\n";
         }
         if (!uploadResult.ok) return 1;
     }
@@ -348,7 +483,12 @@ int cmdMidiList(const Args& a) {
             if (!first) devicesArray += ",";
             first = false;
             JsonObj o;
-            o.str("id", "coremidi:" + std::to_string(d.nativeId))
+#if defined(__linux__)
+            // ALSA sequencer address, client:port (nativeId = client << 16 | port).
+            o.str("id", "alsa:" + std::to_string(d.nativeId >> 16) + ":" + std::to_string(d.nativeId & 0xFFFFu))
+#else
+            o.str("id", "coremidi:" + std::to_string(d.nativeId)) // the macOS app parses this prefix
+#endif
              .str("name", d.name)
              .boolean("input", isInput)
              .boolean("output", isOutput);
@@ -367,7 +507,7 @@ int cmdMidiList(const Args& a) {
          .str("gp5_gp50_output", ntc::toUtf8(detection.outputName));
         std::cout << "{\"operation\":\"midi-list\"," << o.build().substr(1, o.build().size() - 2) << "}\n";
     } else {
-        std::wcout << L"GP-5/GP-50: " << ntc::gp5::describeDetection(detection) << L"\n";
+        wout() << L"GP-5/GP-50: " << ntc::gp5::describeDetection(detection) << L"\n";
         std::cout << "\nAll MIDI inputs:\n";
         for (const auto& d : inputs) std::cout << "  " << d.name << "\n";
         std::cout << "All MIDI outputs:\n";
@@ -389,9 +529,9 @@ int cmdSlots(const Args& a) {
             o.boolean("ok", ok).str("operation", "slots-rename-experimental").num("slot", a.slot).str("diagnostic", ntc::toUtf8(error));
             std::cout << o.build() << "\n";
         } else if (!ok) {
-            std::wcerr << L"Experimental rename failed: " << error << L"\n";
+            werr() << L"Experimental rename failed: " << error << L"\n";
         } else {
-            std::wcout << L"Sent experimental rename+commit for slot " << a.slot << L". " << error << L"\n";
+            wout() << L"Sent experimental rename+commit for slot " << a.slot << L". " << error << L"\n";
         }
         return ok ? 0 : 1;
     }
@@ -417,9 +557,9 @@ int cmdSlots(const Args& a) {
             if (!ok) o.str("error", ntc::toUtf8(error));
             std::cout << o.build() << "\n";
         } else if (!ok) {
-            std::wcerr << (a.deleteSlot ? L"Delete failed: " : L"Rename failed: ") << error << L"\n";
+            werr() << (a.deleteSlot ? L"Delete failed: " : L"Rename failed: ") << error << L"\n";
         } else {
-            std::wcout << (a.deleteSlot ? L"Deleted slot " : L"Renamed slot ") << a.slot << L".\n";
+            wout() << (a.deleteSlot ? L"Deleted slot " : L"Renamed slot ") << a.slot << L".\n";
         }
         return ok ? 0 : 1;
     }
@@ -432,7 +572,7 @@ int cmdSlots(const Args& a) {
             o.boolean("ok", false).str("operation", "slots").str("error", ntc::toUtf8(error));
             std::cout << o.build() << "\n";
         } else {
-            std::wcerr << L"Failed to read SnapTone catalogue: " << error << L"\n";
+            werr() << L"Failed to read SnapTone catalogue: " << error << L"\n";
         }
         return 1;
     }
@@ -449,7 +589,7 @@ int cmdSlots(const Args& a) {
         std::cout << "{\"ok\":true,\"operation\":\"slots\",\"slots\":" << slotsArray << "}\n";
     } else {
         for (const auto& entry : entries) {
-            std::wcout << entry.visibleSlot << L": " << (entry.name.empty() ? L"(empty)" : entry.name) << L"\n";
+            wout() << entry.visibleSlot << L": " << (entry.name.empty() ? L"(empty)" : entry.name) << L"\n";
         }
     }
     return 0;
@@ -470,13 +610,13 @@ int cmdUpload(const Args& a) {
 
     const auto result = ntc::gp5::uploadCloToGp5(cloFile, a.slot - 1,
         [&](int cur, int total, const std::wstring& status) {
-            if (a.debugMidi) std::wcerr << L"[debug] " << status << L"\n";
+            if (a.debugMidi) werr() << L"[debug] " << status << L"\n";
             if (a.json) {
                 JsonObj o;
                 o.num("current", cur).num("total", total).str("message", ntc::toUtf8(status));
                 emitEventFields("progress", o.build().substr(1, o.build().size() - 2));
             } else {
-                std::wcout << L"[" << cur << L"/" << total << L"] " << status << L"\n";
+                wout() << L"[" << cur << L"/" << total << L"] " << status << L"\n";
             }
         });
 
@@ -488,7 +628,7 @@ int cmdUpload(const Args& a) {
          .str("message", ntc::toUtf8(result.message));
         emitEventFields("complete", o.build().substr(1, o.build().size() - 2));
     } else {
-        std::wcout << result.message << L"\n";
+        wout() << result.message << L"\n";
     }
     return result.ok ? 0 : 1;
 }
@@ -528,13 +668,13 @@ int cmdGp200Upload(const Args& a) {
 
     const auto result = ntc::gp200::uploadCloToGp200(cloFile, slot,
         [&](int cur, int total, const std::wstring& status) {
-            if (a.debugMidi) std::wcerr << L"[debug] " << status << L"\n";
+            if (a.debugMidi) werr() << L"[debug] " << status << L"\n";
             if (a.json) {
                 JsonObj o;
                 o.num("current", cur).num("total", total).str("message", ntc::toUtf8(status));
                 emitEventFields("progress", o.build().substr(1, o.build().size() - 2));
             } else {
-                std::wcout << L"[" << cur << L"/" << total << L"] " << status << L"\n";
+                wout() << L"[" << cur << L"/" << total << L"] " << status << L"\n";
             }
         });
 
@@ -546,9 +686,79 @@ int cmdGp200Upload(const Args& a) {
          .str("message", ntc::toUtf8(result.message));
         emitEventFields("complete", o.build().substr(1, o.build().size() - 2));
     } else {
-        std::wcout << result.message << L"\n";
+        wout() << result.message << L"\n";
     }
     return result.ok ? 0 : 1;
+}
+
+// Measures (and optionally re-levels) finished CLO files. With no level
+// option it only reports, so the levels of files you already like can be
+// read off and reused as a --level-target.
+int cmdLevel(const Args& a) {
+    if (a.positional.empty()) {
+        std::cerr << "level: missing <file.clo>\n";
+        return 2;
+    }
+    const bool adjust = levelingRequested(a);
+    ntc::LevelRequest request;
+    if (adjust && !makeLevelRequest(a, request)) return 2;
+    if (adjust && a.inPlace && !a.output.empty()) {
+        std::cerr << "level: --in-place and --output are mutually exclusive\n";
+        return 2;
+    }
+    const fs::path outputDir = a.output;
+    if (!outputDir.empty()) {
+        std::error_code ec;
+        fs::create_directories(outputDir, ec);
+        if (ec) {
+            std::cerr << "level: cannot create " << outputDir.string() << ": " << ec.message() << "\n";
+            return 1;
+        }
+    }
+
+    int failures = 0;
+    for (const auto& item : a.positional) {
+        const fs::path in = item;
+        std::string error;
+        if (!adjust) {
+            ntc::CloLevel level;
+            if (!ntc::measureCloLevel(in, level, error)) {
+                ++failures;
+                std::cerr << in.string() << ": " << error << "\n";
+                continue;
+            }
+            if (a.json) {
+                JsonObj o;
+                o.boolean("ok", true).str("input", in.string()).num("b_taps", static_cast<int>(level.blockBTaps))
+                 .num("level_db", level.levelDb).num("peak_db", level.peakDb);
+                std::cout << o.build() << "\n";
+            } else {
+                std::cout << in.filename().string() << ": level " << formatDb(level.levelDb) << " dB, peak "
+                          << formatDb(level.peakDb) << " dB (B taps " << level.blockBTaps << ")\n";
+            }
+            continue;
+        }
+        fs::path out = in;
+        if (!a.inPlace) {
+            const fs::path dir = outputDir.empty() ? in.parent_path() : outputDir;
+            out = dir / (in.stem().string() + "_LEVELED" + in.extension().string());
+        }
+        ntc::LevelResult result;
+        if (!ntc::levelClo(in, out, request, result, error)) {
+            ++failures;
+            if (a.json) {
+                JsonObj o;
+                o.boolean("ok", false).str("input", in.string()).str("error", error);
+                std::cout << o.build() << "\n";
+            } else {
+                std::cerr << in.string() << ": " << error << "\n";
+            }
+            continue;
+        }
+        if (a.json) std::cout << levelJson(in, out, result).build() << "\n";
+        else printLevelResult(out, result);
+    }
+    return failures == 0 ? 0 : 1;
 }
 
 int cmdCloInfo(const Args& a) {
@@ -994,6 +1204,7 @@ int main(int argc, char** argv) {
     if (command == "upload") return cmdUpload(a);
     if (command == "gp200-upload") return cmdGp200Upload(a);
     if (command == "clo-info") return cmdCloInfo(a);
+    if (command == "level") return cmdLevel(a);
     if (command == "eq-match-batch") return cmdEqMatchBatch(a);
     if (command == "--help" || command == "-h" || command == "help") {
         printUsage();

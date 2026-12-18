@@ -10,6 +10,11 @@
 # (TAlign) -- alignptr() is called nowhere outside this one class, so the
 # rename has no observable effect on behavior.
 #
+# Second patch (2026-12, Linux/GCC 15): r8bbase.h uses uintptr_t but only
+# gets <stdint.h> transitively, which newer GCC/libstdc++ no longer does
+# ("'uintptr_t' does not name a type"). Add the include explicitly. Each
+# patch is applied independently and is idempotent.
+#
 # Invoked as: cmake -DNTC_R8BRAIN_PATCH_FILE=<path/to/r8bbase.h> -P this-file
 
 if(NOT DEFINED NTC_R8BRAIN_PATCH_FILE)
@@ -47,8 +52,21 @@ if(_ntc_r8brain_found EQUAL -1)
             "changed upstream; update this patch (or drop it if the shadow "
             "error is already fixed there).")
     endif()
-    return()
+else()
+    string(REPLACE "${_ntc_r8brain_from}" "${_ntc_r8brain_to}" _ntc_r8brain_contents "${_ntc_r8brain_contents}")
 endif()
 
-string(REPLACE "${_ntc_r8brain_from}" "${_ntc_r8brain_to}" _ntc_r8brain_contents "${_ntc_r8brain_contents}")
+# <stdint.h> for uintptr_t (see the second patch note above).
+string(FIND "${_ntc_r8brain_contents}" "#include <stdint.h>" _ntc_r8brain_has_stdint)
+if(_ntc_r8brain_has_stdint EQUAL -1)
+    string(FIND "${_ntc_r8brain_contents}" "#include <math.h>\n" _ntc_r8brain_math)
+    if(_ntc_r8brain_math EQUAL -1)
+        message(FATAL_ERROR
+            "patch_r8brain_template_shadow.cmake: '#include <math.h>' not found in "
+            "${NTC_R8BRAIN_PATCH_FILE}; cannot add <stdint.h>.")
+    endif()
+    string(REPLACE "#include <math.h>\n" "#include <math.h>\n#include <stdint.h>\n"
+        _ntc_r8brain_contents "${_ntc_r8brain_contents}")
+endif()
+
 file(WRITE "${NTC_R8BRAIN_PATCH_FILE}" "${_ntc_r8brain_contents}")

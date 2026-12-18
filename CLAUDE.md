@@ -10,6 +10,7 @@ Two front ends ship from the same portable conversion/protocol core (`src/core`)
 
 - **Windows x64**: `NamToClo.exe`, a Win32 GUI (`src/gui/gui.cpp`) — the original, full-featured application.
 - **macOS (Apple Silicon)**: `namtoclo`, a CLI (`src/cli/main.cpp`) — conversion, MIDI device discovery, SnapTone catalogue reading, and GP-5/GP-50 upload, driven over CoreMIDI. A native macOS GUI wraps this CLI via SwiftUI (`macos/NamToCloMac`).
+- **Linux**: the same `namtoclo` CLI over the ALSA sequencer, no GUI and no `tone3000` commands. See `LINUX.md`.
 
 This is an independent research/reimplementation project, not affiliated with or endorsed by Valeton or Hotone, and is a public fork of [Goaltoday/NamtoClo](https://github.com/Goaltoday/NamtoClo).
 
@@ -46,6 +47,15 @@ open build-macos-app/NamToClo.app
 
 This one script builds the CLI (CMake), builds the SwiftUI app (SwiftPM), and assembles the bundle.
 
+### Linux
+
+```bash
+cmake --preset linux
+cmake --build --preset linux -j"$(nproc)"
+```
+
+Needs `build-essential cmake git libasound2-dev` (Ubuntu). Output: `build-linux/namtoclo`, with `nam_input_wav.wav` and `reference_clips/` copied next to it. Details in `LINUX.md`.
+
 ### Dependencies
 
 `CMakeLists.txt` uses `FetchContent` to pull three third-party source trees at configure time (requires git + network, or use local overrides):
@@ -76,6 +86,7 @@ src/
   platform/
     windows/  Win32/WinMM implementations of platform.hpp / midi_transport.hpp
     macos/    CoreMIDI/POSIX implementations of the same two seams
+    linux/    ALSA sequencer/POSIX implementations of the same two seams
   gui/        Win32 GUI (gui.cpp) — Windows only
   cli/        namtoclo CLI (main.cpp) — cross-platform
 tests/        hardware-free protocol tests (ctest)
@@ -90,10 +101,12 @@ Everything in `src/core` is platform-neutral except two narrow seams, each with 
 **`platform.hpp`** (`toUtf8`/`fromUtf8`, `executablePath`, `platformErrorMessage`):
 - `platform/windows/platform_win.cpp`: Win32
 - `platform/macos/platform_mac.cpp`: UTF-8/UTF-32 conversion via `_NSGetExecutablePath` (since `wchar_t` is 32-bit on macOS vs 16-bit on Windows; every caller treats `wstring` as opaque Unicode, so substitution is transparent)
+- `platform/linux/platform_linux.cpp`: same UTF-8/UTF-32 conversion; `executablePath` via `/proc/self/exe`
 
 **`midi_transport.hpp`** (`MidiTransport`: `listInputs`/`listOutputs`/`openInput`/`openOutput`/`sendMessage`/`close`):
 - `platform/windows/midi_transport_winmm.cpp`: WinMM
 - `platform/macos/midi_transport_coremidi.cpp`: CoreMIDI (includes SysEx packet reassembly since CoreMIDI can split one logical SysEx across multiple `MIDIPacket`s)
+- `platform/linux/midi_transport_alsa.cpp`: ALSA sequencer, with RtMidi-style port names (`GP-5:GP-5 MIDI 1 24:0`) so the existing name detection works unchanged, and SysEx reassembly for the same reason as CoreMIDI
 
 `gp5_midi.cpp` and `gp200_midi.cpp` are fully portable: nibble encoding/decoding, CRC-8, ACK/completion byte matching, retry policy, and SnapTone catalogue parsing are written once against `MidiTransport` and never differ between platforms. Don't spread `#ifdef`s through `src/core` — extend `platform.hpp` or `midi_transport.hpp` instead.
 
@@ -134,7 +147,7 @@ Added 2026-09-07. The portable core (`src/core`) is unchanged in behavior on Win
 - ✅ GP-200 CLI subcommand (`namtoclo gp200-upload`) added 2026-09-16, reusing `gp200_clo_upload.*`/`gp200_midi.*` directly.
 - ⬜ Conversion parity test comparing Windows vs. macOS output bytes for same `.nam` (no regression expected since algorithm has no platform-conditional code, but not machine-verified across both OSes).
 
-**If you touch `src/core`:** it must stay free of `<windows.h>`, `#include <CoreMIDI/...>`, or any other OS header. If a change needs new platform behavior, add it to `platform.hpp` or `midi_transport.hpp` and implement it in both `platform/windows/` and `platform/macos/`.
+**If you touch `src/core`:** it must stay free of `<windows.h>`, `#include <CoreMIDI/...>`, or any other OS header. If a change needs new platform behavior, add it to `platform.hpp` or `midi_transport.hpp` and implement it in `platform/windows/`, `platform/macos/` and `platform/linux/`.
 
 ## Quality & investigation
 

@@ -6,8 +6,8 @@ else()
     project(NamToClo VERSION 2.9.0 LANGUAGES C CXX)
 endif()
 
-if(NOT WIN32 AND NOT APPLE)
-    message(FATAL_ERROR "NAM to CLO supports Windows x64 and macOS (Apple Silicon first). See CLAUDE.md.")
+if(NOT WIN32 AND NOT APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    message(FATAL_ERROR "NAM to CLO supports Windows x64, macOS (Apple Silicon first) and Linux (CLI only). See CLAUDE.md.")
 endif()
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "A 64-bit build is required.")
@@ -169,6 +169,8 @@ add_library(namtoclo_core OBJECT
     src/core/clo_refiner.hpp
     src/core/common.cpp
     src/core/common.hpp
+    src/core/loudness.cpp
+    src/core/loudness.hpp
     src/core/platform.hpp
     src/core/midi_transport.hpp
     src/core/gp5_optimizer.cpp
@@ -256,6 +258,19 @@ elseif(APPLE)
     set_source_files_properties(src/platform/macos/net_client_mac.mm PROPERTIES
         COMPILE_FLAGS "-fobjc-arc"
     )
+else()
+    # Linux: CLI only. MIDI goes through the ALSA sequencer (what RtMidi and
+    # desktop MIDI apps use, so it coexists with PipeWire/JACK bridges instead
+    # of grabbing the raw device). The Tone3000 client is left out, as on
+    # Windows CLI builds: net_client.hpp has no Linux implementation, and the
+    # CLI only calls into it under __APPLE__.
+    find_package(ALSA REQUIRED)
+    find_package(Threads REQUIRED)
+    target_sources(namtoclo_core PRIVATE
+        src/platform/linux/platform_linux.cpp
+        src/platform/linux/midi_transport_alsa.cpp
+    )
+    target_link_libraries(namtoclo_core PUBLIC ALSA::ALSA Threads::Threads)
 endif()
 
 if(MSVC)
@@ -349,6 +364,11 @@ endfunction()
 
 ntc_copy_runtime_resources(namtoclo)
 install(DIRECTORY resources/reference_clips/ DESTINATION reference_clips)
+# The converter resolves nam_input_wav.wav next to its executable, so an
+# installed copy needs it too (the post-build copy above only covers the build tree).
+if(EXISTS "${CMAKE_SOURCE_DIR}/nam_input_wav.wav")
+    install(FILES nam_input_wav.wav DESTINATION .)
+endif()
 
 # --------------------------------------------------------------------------
 # Hardware-free protocol tests (see tests/gp5_protocol_test.cpp): exercise
