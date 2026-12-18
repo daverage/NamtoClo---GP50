@@ -2,7 +2,7 @@
 
 > **This is a fork** of [Goaltoday/NamtoClo](https://github.com/Goaltoday/NamtoClo), focused on GP-5/GP-50 support and conversion quality improvements. See [Changes in this fork](#changes-in-this-fork) below for what's different from upstream.
 
-Cross-platform application for converting Neural Amp Modeler (`.nam`) models to CLO files and uploading CLO files directly to Valeton GP-200, GP-5 and GP-50 devices over USB MIDI. Ships as a Windows x64 GUI (`NamToClo.exe`) and a native macOS app for Apple Silicon (`NamToClo.app`, wrapping a `namtoclo` CLI) — see [macOS (Apple Silicon)](#macos-apple-silicon) below.
+Cross-platform application for converting Neural Amp Modeler (`.nam`) models to CLO files and uploading CLO files directly to Valeton GP-200, GP-5 and GP-50 devices over USB MIDI. Ships as a Windows x64 GUI (`NamToClo.exe`), a native macOS app for Apple Silicon (`NamToClo.app`, wrapping a `namtoclo` CLI) and a `namtoclo` CLI for Linux — see [macOS (Apple Silicon)](#macos-apple-silicon) and [Linux](#linux) below.
 
 ![NamToClo macOS Convert tab](resources/screenshots/macos_convert_tab.png)
 
@@ -520,6 +520,22 @@ GP-200 upload is implemented in the portable core but not yet exposed as a CLI s
 
 SnapTone **delete** (`slots --slot N --delete`) is implemented and confirmed working on real GP-5/GP-50 hardware. SnapTone **rename** is not implemented — an extensive real-hardware investigation (MIDI-level and raw-USB-level, on both macOS and Windows) traced the write command Valeton Suite uses byte-for-byte but could not get the identical bytes to take effect from this codebase; see `CLAUDE.md` for the full writeup if you want to pick this up.
 
+### Linux
+
+The same `namtoclo` CLI builds on Linux, with USB MIDI over the ALSA sequencer (no GUI, no
+Tone3000 commands). On Ubuntu/Kubuntu:
+
+```bash
+sudo apt install build-essential cmake git libasound2-dev
+cmake --preset linux
+cmake --build --preset linux -j"$(nproc)"
+./build-linux/namtoclo convert amp.nam --output out/ --level-target -18
+./build-linux/namtoclo upload out/amp_NATIVE_GP5GP50_512.clo --slot 51
+```
+
+Conversion and GP-5 upload are confirmed on real hardware. See [`LINUX.md`](LINUX.md) for
+permissions, packaging and the output-level options.
+
 ---
 
 ## Changes in this fork
@@ -572,6 +588,12 @@ on GP-5/GP-50 conversion quality and confirming GP-50 hardware support end-to-en
   Tone3000 search/download/preview integration, without touching Terminal. Built and
   signed by a single script (`scripts/build_macos_app.sh`). GP-200 upload is not yet
   available on macOS.
+- **Linux CLI.** `namtoclo` builds on Linux and uploads to a GP-5/GP-50 over the ALSA
+  sequencer, confirmed on a real GP-5. See [`LINUX.md`](LINUX.md).
+- **Output level normalization.** Converted SnapTones keep the loudness of their NAM
+  capture, and captures differ by 30 dB or more. `convert --level-target`/`--level-match`
+  and the new `level` command scale only Block B (the last, linear stage), so every
+  SnapTone can sit at one level without changing its tone.
 - **A real, user-reported Tone Match loudness bug fixed.** Tone Match output was
   measurably (10-19dB) quieter than a plain conversion of the same NAM, traced to the
   final level-match step comparing against the raw NAM render instead of against the

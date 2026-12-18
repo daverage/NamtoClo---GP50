@@ -13,3 +13,14 @@ Sample-rate conversion uses `r8brain-free-src` (MIT), compiled into the applicat
 The converter uses Takuya Ooura's FFT4G RDFT implementation from the SoXR 0.1.3 source tree, compiled directly into the application.
 
 The corresponding upstream license files/notices should be preserved when distributing compiled builds.
+
+## OpenGP5 NAM Loader (level measurement method)
+
+`src/core/loudness.cpp` ports the plucked-chord level reference signal (`calib_synth.py`) and the
+"Normalize" level measurement of OpenGP5's NAM Loader (https://github.com/OpenGP5/OpenGP5),
+MIT License, Copyright (c) 2026 the OpenGP5 contributors.
+
+## libebur128 (K-weighting filter design)
+
+The ITU-R BS.1770 K-weighting filter design in `src/core/loudness.cpp` follows libebur128
+(https://github.com/jiixyj/libebur128), MIT License, Copyright (c) 2011 Jan Kokemüller.

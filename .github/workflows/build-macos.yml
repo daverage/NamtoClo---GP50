@@ -7,7 +7,7 @@ on:
 
 jobs:
   build:
-    runs-on: macos-14 # Apple Silicon runner
+    runs-on: macos-15 # Apple Silicon runner (macos-14 was retired 2026-11-02)
     steps:
       - uses: actions/checkout@v4
       - name: Install Ninja
