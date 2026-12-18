@@ -71,7 +71,7 @@ Needs `build-essential cmake git libasound2-dev` (Ubuntu). Output: `build-linux/
 ### CI
 
 - `.github/workflows/build-windows.yml`: builds `NamToClo.exe` on every push/PR.
-- `.github/workflows/build-macos.yml`: builds `namtoclo` CLI on `macos-14` (Apple Silicon), runs `ctest` (protocol tests), builds SwiftUI app via `scripts/build_macos_app.sh`.
+- `.github/workflows/build-macos.yml`: builds `namtoclo` CLI on `macos-15` (Apple Silicon), runs `ctest` (protocol tests), builds SwiftUI app via `scripts/build_macos_app.sh`.
 - `.github/workflows/release.yml`: on `v*` tags, publishes Windows release asset (exe + resources + README + LICENSE + THIRD_PARTY.md).
 
 ## Architecture
